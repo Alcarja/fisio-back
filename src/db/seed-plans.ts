@@ -17,15 +17,15 @@ const tiers = (one: number, three: number, six: number, ten: number) => [
 const PLANS = [
   {
     name: "Esencial",
-    description: "La agenda, las clases y la reserva online.",
+    description: "La agenda, las citas periódicas y las clases.",
     position: 1,
     priceTiers: tiers(29, 49, 79, 109),
     extraProfessionalCents: euros(10),
-    features: ["online_booking"],
+    features: [],
   },
   {
     name: "Clínica",
-    description: "Esencial + pacientes e historia clínica, recordatorios y ejercicios para casa.",
+    description: "Esencial + reserva online, pacientes e historia clínica, recordatorios y ejercicios para casa.",
     position: 2,
     priceTiers: tiers(49, 79, 119, 159),
     extraProfessionalCents: euros(12),

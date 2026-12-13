@@ -157,9 +157,12 @@ const longDate = (date: string) => {
 const HORIZON_HOURS = MAX_HOURS_BEFORE + 1;
 
 // Sends the reminders that are due, in every clinic that has them active.
+// sendBefore: also those due before it. The job runs only every two hours
+// (none at night), so it passes the next run: what would be due by then goes
+// out now, a little early instead of late.
 // Safe to run often and from several processes: each reminder is claimed in
 // the database before it's sent, so it can't go out twice
-export async function sendDueReminders(now = new Date()) {
+export async function sendDueReminders(now = new Date(), sendBefore = now) {
   const rows = await db
     .select({
       appointmentId: appointment.id,
@@ -200,7 +203,7 @@ export async function sendDueReminders(now = new Date()) {
       and(
         inArray(appointment.status, ["booked", "confirmed"]),
         sql`${appointment.startsAt} > ${now.toISOString()}::timestamptz`,
-        sql`${appointment.startsAt} < ${new Date(now.getTime() + HORIZON_HOURS * 3600_000).toISOString()}::timestamptz`,
+        sql`${appointment.startsAt} < ${new Date(sendBefore.getTime() + HORIZON_HOURS * 3600_000).toISOString()}::timestamptz`,
         sql`coalesce(${organization.status}, 'active') <> 'inactive'`,
       ),
     );
@@ -216,8 +219,9 @@ export async function sendDueReminders(now = new Date()) {
     const { settings } = settingsByClinic.get(row.clinicId)!;
     const timeZone = row.timeZone ?? "Europe/Madrid";
     const dueAt = reminderDueAt(row.startsAt, timeZone, settings);
-    // Not yet; or booked after its moment (they've just booked: they know)
-    if (now < dueAt || row.createdAt >= dueAt) continue;
+    // Not yet (not even before the next run); or booked after its moment
+    // (they've just booked: they know)
+    if (sendBefore < dueAt || row.createdAt >= dueAt) continue;
 
     const email = row.email.toLowerCase();
     // Claim it. Already there = sent before (or another process has it)
@@ -271,42 +275,32 @@ export async function sendDueReminders(now = new Date()) {
   return sent;
 }
 
-// Runs sendDueReminders every few minutes while the server is up. Only where
-// SEND_REMINDERS=true (the production server): a laptop pointing at the same
-// database must never email patients. One process at a time sends
-const EVERY_MS = 5 * 60 * 1000;
+// Called by the shared schedule (backgroundJobs.ts), every two hours by day.
+// Only where SEND_REMINDERS=true (the production server): a laptop pointing
+// at the same database must never email patients. One process at a time sends
+export async function runReminderJob(now: Date, nextRun: Date) {
+  if (process.env.SEND_REMINDERS !== "true") return;
+  const client = await pool.connect();
+  try {
+    const { rows } = await client.query<{ locked: boolean }>(
+      "select pg_try_advisory_lock(hashtext('kineflow_reminders')) as locked",
+    );
+    if (!rows[0]?.locked) return;
+    try {
+      const sent = await sendDueReminders(now, nextRun);
+      if (sent > 0) console.log(`[reminders] ${sent} sent`);
+    } finally {
+      await client.query("select pg_advisory_unlock(hashtext('kineflow_reminders'))");
+    }
+  } finally {
+    client.release();
+  }
+}
 
-export function startReminderScheduler() {
+export function logReminderMode() {
   if (process.env.SEND_REMINDERS !== "true") {
     console.log("[reminders] not sending from this server (SEND_REMINDERS is not true)");
-    return;
   }
-  let running = false;
-  const run = async () => {
-    if (running) return;
-    running = true;
-    const client = await pool.connect().catch(() => null);
-    try {
-      if (!client) return;
-      const { rows } = await client.query<{ locked: boolean }>(
-        "select pg_try_advisory_lock(hashtext('kineflow_reminders')) as locked",
-      );
-      if (!rows[0]?.locked) return;
-      try {
-        const sent = await sendDueReminders();
-        if (sent > 0) console.log(`[reminders] ${sent} sent`);
-      } finally {
-        await client.query("select pg_advisory_unlock(hashtext('kineflow_reminders'))");
-      }
-    } catch (error) {
-      logError("[reminders] run failed", error);
-    } finally {
-      client?.release();
-      running = false;
-    }
-  };
-  setTimeout(run, 30_000);
-  setInterval(run, EVERY_MS);
 }
 
 // What the calendar shows for each patient of each appointment:

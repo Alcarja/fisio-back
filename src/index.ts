@@ -5,8 +5,9 @@ import { toNodeHandler } from "better-auth/node";
 import { auth } from "./auth.js";
 import { assertEncryptionKey } from "./lib/encryption.js";
 import { logError, safePath } from "./lib/logError.js";
-import { startDomainChecker } from "./lib/domains.js";
-import { startReminderScheduler } from "./lib/reminders.js";
+import { startBackgroundJobs } from "./lib/backgroundJobs.js";
+import { logDomainCheckMode } from "./lib/domains.js";
+import { logReminderMode } from "./lib/reminders.js";
 import routes from "./routes/index.js";
 
 // The clinical texts are encrypted with it: don't start without it
@@ -62,8 +63,10 @@ app.use((error: unknown, req: Request, res: Response, _next: NextFunction) => {
 
 app.listen(PORT, HOST, () => {
   console.log(`Server running on http://${HOST}:${PORT}`);
-  // Appointment reminders: only where SEND_REMINDERS=true
-  startReminderScheduler();
-  // Clinics' own domains: only where CHECK_DOMAINS=true
-  startDomainChecker();
+  // Appointment reminders (only where SEND_REMINDERS=true) and clinics' own
+  // domains (only where CHECK_DOMAINS=true), on one schedule: every two hours
+  // from 08:00 to 22:00, Madrid time (lib/backgroundJobs.ts)
+  logReminderMode();
+  logDomainCheckMode();
+  if (process.env.SEND_REMINDERS === "true" || process.env.CHECK_DOMAINS === "true") startBackgroundJobs();
 });

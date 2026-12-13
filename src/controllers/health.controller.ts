@@ -7,7 +7,15 @@ export const getRoot = (_req: Request, res: Response) => {
   res.json({ message: "Hello from Express + TypeScript" });
 };
 
-export const getHealth = async (_req: Request, res: Response) => {
+// The API process is up. Doesn't touch the database on purpose: uptime
+// monitors call it every few minutes, and a query each time would keep Neon
+// awake (and billing compute) all day
+export const getHealth = (_req: Request, res: Response) => {
+  res.json({ status: "ok" });
+};
+
+// The database answers. Wakes Neon up: call it by hand, never from a monitor
+export const getDbHealth = async (_req: Request, res: Response) => {
   try {
     await db.execute(sql`select 1`);
     res.json({ status: "ok", db: "connected" });

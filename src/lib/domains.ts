@@ -206,14 +206,14 @@ async function emailOwners(clinicId: string, template: "domainConnected" | "doma
 
 // ---------- The periodic job ----------
 
-const EVERY_MS = 10 * 60_000;
 const DAY_MS = 86_400_000;
 const LOCK = "hashtext('kineflow_domains')";
 
 // Madrid's hour, for the once-a-day pass
 const madridHour = (now: Date) =>
   Number(new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Madrid", hour: "2-digit", hourCycle: "h23" }).format(now));
-const DAILY_HOUR = 6;
+// The first run of the day (backgroundJobs.ts: nothing runs before 08:00)
+const DAILY_HOUR = 8;
 
 async function clinicsWith(where: ReturnType<typeof and>) {
   const rows = await db.selectDistinct({ id: clinicSiteDomain.organizationId }).from(clinicSiteDomain).where(where);
@@ -221,7 +221,7 @@ async function clinicsWith(where: ReturnType<typeof and>) {
 }
 
 export async function runDomainJobs(now = new Date(), { daily }: { daily: boolean }) {
-  // Every 10 minutes: new domains (last 7 days) and broken ones that used to
+  // Every run (every two hours by day): new domains (last 7 days) and broken ones that used to
   // work, so they come back quickly once fixed
   const recent = await clinicsWith(
     or(
@@ -268,44 +268,36 @@ export async function runDomainJobs(now = new Date(), { daily }: { daily: boolea
   return checked;
 }
 
-// Started from index.ts. Only on the server (CHECK_DOMAINS=true), and only
-// one process at a time (advisory lock, like the reminders)
-export function startDomainChecker() {
+// Called by the shared schedule (backgroundJobs.ts). Only on the server
+// (CHECK_DOMAINS=true), and only one process at a time (advisory lock, like
+// the reminders)
+let lastDaily = "";
+
+export async function runDomainJob(now: Date) {
+  if (process.env.CHECK_DOMAINS !== "true" || !domainsConfigured()) return;
+  const client = await pool.connect();
+  try {
+    const { rows } = await client.query<{ locked: boolean }>(`select pg_try_advisory_lock(${LOCK}) as locked`);
+    if (!rows[0]?.locked) return;
+    try {
+      const today = now.toISOString().slice(0, 10);
+      // The 08:00 run (not after a restart later on: it emails owners)
+      const daily = madridHour(now) === DAILY_HOUR && lastDaily !== today;
+      if (daily) lastDaily = today;
+      const checked = await runDomainJobs(now, { daily });
+      if (checked > 0) console.log(`[domains] ${checked} checked${daily ? " (daily pass)" : ""}`);
+    } finally {
+      await client.query(`select pg_advisory_unlock(${LOCK})`);
+    }
+  } finally {
+    client.release();
+  }
+}
+
+export function logDomainCheckMode() {
   if (process.env.CHECK_DOMAINS !== "true") {
     console.log("[domains] not checking from this server (CHECK_DOMAINS is not true)");
-    return;
-  }
-  if (!domainsConfigured()) {
+  } else if (!domainsConfigured()) {
     console.warn("[domains] CHECK_DOMAINS=true but SERVER_IPV4 is not set: not checking");
-    return;
   }
-  let running = false;
-  let lastDaily = "";
-  const run = async () => {
-    if (running) return;
-    running = true;
-    const client = await pool.connect().catch(() => null);
-    try {
-      if (!client) return;
-      const { rows } = await client.query<{ locked: boolean }>(`select pg_try_advisory_lock(${LOCK}) as locked`);
-      if (!rows[0]?.locked) return;
-      try {
-        const now = new Date();
-        const today = now.toISOString().slice(0, 10);
-        const daily = madridHour(now) === DAILY_HOUR && lastDaily !== today;
-        if (daily) lastDaily = today;
-        const checked = await runDomainJobs(now, { daily });
-        if (checked > 0) console.log(`[domains] ${checked} checked${daily ? " (daily pass)" : ""}`);
-      } finally {
-        await client.query(`select pg_advisory_unlock(${LOCK})`);
-      }
-    } catch (error) {
-      logError("[domains] run failed", error);
-    } finally {
-      client?.release();
-      running = false;
-    }
-  };
-  setTimeout(run, 60_000);
-  setInterval(run, EVERY_MS);
 }
